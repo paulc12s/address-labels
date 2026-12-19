@@ -1,0 +1,7 @@
+.DS_Store
+
+# Address lists and generated labels are private
+*.csv
+*.tsv
+*.txt
+*.pdf

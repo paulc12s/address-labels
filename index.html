@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<!-- Blocks every network request, so addresses cannot leave the page. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width">
+<title>Address labels</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ccc, #555); --muted: light-dark(#666, #aaa); }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: 400px 1fr; height: 100vh; }
+  #side { padding: 20px; overflow: auto; border-right: 1px solid var(--line); }
+  h1 { font-size: 19px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: var(--muted); }
+  textarea { width: 100%; height: 38vh; font: 13px/1.4 ui-monospace, monospace; padding: 8px; resize: vertical; }
+  .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 8px 0; }
+  .row input[type=number] { width: 90px; font: inherit; }
+  .row select, .row input[type=text] { width: 230px; font: inherit; }
+  [hidden] { display: none !important; }
+  #save { width: 100%; padding: 10px; font: 600 15px system-ui; margin: 10px 0; }
+  #warn label { display: block; margin: 6px 0; }
+  #warn small { color: var(--muted); display: block; margin-left: 22px; }
+  #pages { overflow: auto; padding: 20px; background: light-dark(#e8e8e8, #222); }
+  #pages svg { display: block; width: 100%; aspect-ratio: 8.5 / 11; content-visibility: auto; max-width: 680px; margin: 0 auto 20px; background: #fff; box-shadow: 0 1px 5px #0005; }
+  @media (max-width: 800px) { body { display: block; height: auto; } #side { border: 0; } }
+</style>
+<div id="side">
+  <h1>Address labels</h1>
+  <p>Nothing leaves this page.</p>
+  <div class="row"><label for="template">Avery label</label><select id="template"></select></div>
+  <textarea id="text" spellcheck="false" autocomplete="off" aria-label="Addresses" placeholder="Paste cells from Google Sheets here, or drop a .txt, .csv or .tsv file.
+
+In plain text, put a blank line between addresses."></textarea>
+  <div class="row"><input type="file" id="file" accept=".txt,.csv,.tsv,text/*" aria-label="Open address file"></div>
+  <p id="fileNote" role="alert" hidden></p>
+  <div class="row"><label for="start">Start at label (1–<span id="per"></span>, for a partly used sheet)</label><input type="number" id="start" min="1" value="1"></div>
+  <div class="row"><label for="mode">PDF stores</label><select id="mode"><option value="graphics">Graphics (any font)</option><option value="text">Text (selectable, 3 fonts)</option></select></div>
+  <p id="modeNote" role="status" hidden></p>
+  <div class="row"><label for="font">Font</label><select id="font"></select></div>
+  <div class="row" id="otherRow" hidden><label for="other">Font name</label><input type="text" id="other" placeholder="As shown in Font Book"></div>
+  <p id="fontNote" role="status" hidden>That font isn’t installed, so Helvetica is used instead.</p>
+  <div class="row"><label for="size">Font size (long lines shrink to fit)</label><input type="number" id="size" min="6" max="30" value="14"></div>
+  <div class="row"><label for="align">Alignment</label><select id="align"><option value="left">Left</option><option value="center">Center</option></select></div>
+  <div class="row"><label for="dx">Nudge right (inches)</label><input type="number" id="dx" step="0.01" value="0"></div>
+  <div class="row"><label for="dy">Nudge down (inches)</label><input type="number" id="dy" step="0.01" value="0"></div>
+  <div class="row"><label for="outline">Print label outlines (for an alignment test on plain paper)</label><input type="checkbox" id="outline"></div>
+  <button id="save" disabled>Download PDF</button>
+  <p id="count" role="status"></p>
+  <div id="warn"></div>
+  <p>Print at 100% / Actual Size, not “Fit to page”.</p>
+</div>
+<div id="pages"></div>
+
+<script id="core">
+// Geometry in points (72/inch), measured from the top left of a US Letter page.
+const IN = 72, PAGE_W = 8.5 * IN, PAGE_H = 11 * IN, LEADING = 1.25;
+const template = (name, size, inches) => ({ name, size, ...Object.fromEntries(Object.entries(inches).map(([k, v]) => [k, v * IN])) });
+const TEMPLATES = {
+  18663: { cols: 2, rows: 5, ...template('18663 (2″ × 4″, 10 per sheet)', 14,
+    { w: 4, h: 2, left: 0.15625, top: 0.5, pitchX: 4.1875, pitchY: 2, padX: 0.3, padY: 0.15 }) },
+  18660: { cols: 3, rows: 10, ...template('18660 (1″ × 2⅝″, 30 per sheet)', 11,
+    { w: 2.625, h: 1, left: 0.1875, top: 0.5, pitchX: 2.75, pitchY: 1, padX: 0.15, padY: 0.08 }) },
+};
+
+// ---- Input: everything is normalized to blocks of lines separated by a blank line ----
+// Control, zero-width and text-direction characters are dropped: they are invisible but can garble a label.
+const cleanLines = s => s.normalize('NFC').split(/\r\n|\r|\n/).map(l => l.replace(/\s+/g, ' ')
+  .replace(/[\p{Cc}\u{AD}\u{200B}\u{200E}\u{200F}\u{202A}-\u{202E}\u{2060}-\u{2069}]/gu, '').trim()).filter(Boolean);
+// Limits that keep the page responsive and the PDF well within browser memory.
+// MAX_INPUT is for a file or paste, which may have other columns; MAX_TEXT is for the addresses themselves.
+const MAX_LABELS = 2000, MAX_INPUT = 5e6, MAX_TEXT = 5e5, MAX_LINES = 20, MAX_LINE = 200;
+const tooMany = n => n.toLocaleString('en-US') + ' addresses is over the limit of ' + MAX_LABELS.toLocaleString('en-US') + '. Split the list and make a PDF for each part.';
+const TOO_BIG = 'That is too much text for an address list.';
+const max = list => list.reduce((a, b) => Math.max(a, b), 0);
+
+function parseDelimited(text, delim) {
+  const rows = [[]];
+  let cell = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') { cell += '"'; i++; }
+      else quoted = false;
+    } else if (c === '"' && cell === '') quoted = true;
+    else if (c === delim) { rows.at(-1).push(cell); cell = ''; }
+    else if (c === '\n') { rows.at(-1).push(cell); cell = ''; rows.push([]); }
+    else cell += c;
+  }
+  rows.at(-1).push(cell);
+  return rows;
+}
+
+// With several columns, use the one whose cells have the most lines (the full address).
+// If no cell is multi-line, each row is one address with a column per line.
+function rowsToLabels(rows) {
+  const cells = rows.map(r => r.map(cleanLines));
+  const width = max(cells.map(r => r.length));
+  let best = 0, bestAvg = 0;
+  for (let c = 0; c < width; c++) {
+    const used = cells.map(r => r[c] || []).filter(l => l.length);
+    const avg = used.length ? used.reduce((n, l) => n + l.length, 0) / used.length : 0;
+    if (avg > bestAvg) { best = c; bestAvg = avg; }
+  }
+  return cells.map(r => bestAvg > 1 ? r[best] || [] : joinCityLine(r.flat())).filter(l => l.length);
+}
+
+// Separate city, state and ZIP columns belong on one line.
+function joinCityLine(c) {
+  const i = c.findIndex((s, i) => i > 1 && /^\d{4,5}(-\d{4})?$/.test(s) && stateOf(c[i - 1])?.city === '');
+  return i < 0 ? c : [...c.slice(0, i - 2), c[i - 2] + ', ' + c[i - 1] + ' ' + c[i], ...c.slice(i + 1)];
+}
+
+const parseBlocks = text => text.replace(/\r\n?/g, '\n').split(/\n\s*\n/).map(cleanLines).filter(l => l.length);
+
+function parseInput(text, delim) {
+  text = text.replace(/\r\n?/g, '\n');
+  // A tab only means columns when there is text on both sides of it.
+  if (!delim && (/\S *\t[\t ]*\S/.test(text) || /(^|\n)"[^"]*\n/.test(text))) delim = '\t';
+  return delim ? rowsToLabels(parseDelimited(text, delim)) : parseBlocks(text);
+}
+
+// Excel often saves CSV in an older encoding, so fall back when the bytes are not valid UTF-8.
+function decodeFile(buffer) {
+  const b = new Uint8Array(buffer);
+  if (b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder('utf-16le').decode(b);
+  if (b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder('utf-16be').decode(b);
+  if (b.includes(0)) throw new Error('That isn’t a text file. Export the spreadsheet as CSV and open that.');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
+  catch { return new TextDecoder('windows-1252').decode(b); }
+}
+
+const toText = labels => labels.map(l => l.join('\n')).join('\n\n');
+
+// ---- Validation: offline checks of form and consistency. It cannot tell whether an address exists. ----
+// Code, name, and the 3-digit ZIP prefixes in use.
+const STATES = new Map(('AL Alabama 350-369|AK Alaska 995-999|AZ Arizona 850-865|AR Arkansas 716-729,755|CA California 900-961|CO Colorado 800-816|' +
+  'CT Connecticut 060-069|DE Delaware 197-199|DC District of Columbia 200-205,569|FL Florida 320-349|GA Georgia 300-319,398-399|HI Hawaii 967-968|' +
+  'ID Idaho 832-838|IL Illinois 600-629|IN Indiana 460-479|IA Iowa 500-528|KS Kansas 660-679|KY Kentucky 400-427|LA Louisiana 700-714|ME Maine 039-049|' +
+  'MD Maryland 206-219|MA Massachusetts 010-027,055|MI Michigan 480-499|MN Minnesota 550-567|MS Mississippi 386-397|MO Missouri 630-658|MT Montana 590-599|' +
+  'NE Nebraska 680-693|NV Nevada 889-898|NH New Hampshire 030-038|NJ New Jersey 070-089|NM New Mexico 870-884|NY New York 005,063,100-149|' +
+  'NC North Carolina 270-289|ND North Dakota 580-588|OH Ohio 430-459|OK Oklahoma 730-749|OR Oregon 970-979|PA Pennsylvania 150-196|RI Rhode Island 028-029|' +
+  'SC South Carolina 290-299|SD South Dakota 570-577|TN Tennessee 370-385|TX Texas 733,750-799,885|UT Utah 840-847|VT Vermont 050-059|VA Virginia 201,220-246|' +
+  'WA Washington 980-994|WV West Virginia 247-268|WI Wisconsin 530-549|WY Wyoming 820-831,834|PR Puerto Rico 006-007,009|VI Virgin Islands 008|GU Guam 969|' +
+  'AS American Samoa 967|MP Northern Mariana Islands 969|AA AA 340|AE AE 090-098|AP AP 962-966').split('|').map(s => {
+    const [, code, name, zips] = s.match(/^(..) (.+) (\S+)$/);
+    return [code, { name, zips: zips.split(',').map(r => r.split('-').map(Number)) }];
+  }));
+const STATE_NAMES = new Map([...STATES].map(([code, s]) => [s.name.toLowerCase(), code]));
+// Longest first, so West Virginia is not read as Virginia.
+const STATE_END = new RegExp('(?:^|[\\s,])(' + [...STATE_NAMES.keys()].sort((a, b) => b.length - a.length).join('|') + '|[a-z]{2})$', 'i');
+
+const UK = ['uk', 'united kingdom', 'great britain', 'england', 'scotland', 'wales', 'northern ireland'];
+const COUNTRIES = new Set(UK);
+{
+  const names = new Intl.DisplayNames('en', { type: 'region', fallback: 'none' });
+  const AZ = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+  for (const a of AZ) for (const b of AZ) { const n = names.of(a + b); if (n && a + b !== 'US') COUNTRIES.add(plain(n)); }
+}
+const COUNTRY_INSIDE = new RegExp('(?:^|[ ,])(' + [...COUNTRIES].map(c => c.replace(/[^a-z ]/g, '.')).join('|') + ')(?=$|[ ,])');
+
+function plain(s) { return s.toLowerCase().replace(/\./g, '').replace(/&/g, 'and').replace(/^the /, '').trim(); }
+
+// "Springfield, IL" -> { city: 'Springfield', state: 'IL' }; null if it does not end with a state.
+function stateOf(s) {
+  if (s.length > MAX_LINE) return null;
+  s = s.replace(/\./g, '').replace(/[\s,]+$/, '');
+  const m = s.match(STATE_END);
+  const state = m && (STATE_NAMES.get(m[1].toLowerCase()) || m[1].toUpperCase());
+  return STATES.has(state) ? { city: s.slice(0, m.index).replace(/[\s,]+$/, ''), state } : null;
+}
+
+function cityLine(line) {
+  const m = line.match(/^(.*?)[\s,]+(\d[\d-]*)$/), place = m && stateOf(m[1]);
+  return place && { ...place, zip: m[2] };
+}
+const ZIP = /^\d{5}(-\d{4})?$/;
+const UK_POSTCODE = /(?:^|[\s,])([A-Z]{1,2}\d[A-Z\d]?)( ?)(\d[A-Z]{2})$/i;
+const CANADA_POSTCODE = /(?:^|[\s,])[A-Z]\d[A-Z][ -]?\d[A-Z]\d$/i;
+
+// Checks one label. Returns { issues, city, state, zip, street }, the last four only for a US address.
+function checkAddress(lines) {
+  if (lines.length > MAX_LINES || lines.some(l => l.length > MAX_LINE)) return { issues: ['Too long for a label'], tooLong: true };
+  if (lines.length < 2) return { issues: [/\d/.test(lines[0]) ? 'Everything is on one line' : 'No address'] };
+  const issues = [];
+  let body = lines;
+  if (/^(usa?|united states( of america)?)$/.test(plain(body.at(-1)))) body = body.slice(0, -1);
+  if (body.length > 1 && ZIP.test(body.at(-1))) body = [...body.slice(0, -2), body.at(-2) + ' ' + body.at(-1)];
+  if (body.length > 6 || body.slice(0, -1).some(l => ZIP.test(cityLine(l)?.zip)))
+    issues.push('Looks like more than one address; put a blank line between them');
+  if (/^(\d+ |p\.? ?o\.? box)/i.test(body[0])) issues.push('No name');
+
+  const last = body.at(-1), us = cityLine(last);
+  if (us) {
+    const { city, state, zip } = us;
+    if (!city) issues.push('No city');
+    if (/^\d{4}(-\d{4})?$/.test(zip)) issues.push('ZIP has 4 digits; a leading 0 may have been lost');
+    else if (!ZIP.test(zip)) issues.push('ZIP should be 5 digits, or 5+4 like 62701-1234');
+    else if (!STATES.get(state).zips.some(([a, b = a]) => +zip.slice(0, 3) >= a && +zip.slice(0, 3) <= b))
+      issues.push('ZIP ' + zip + ' isn’t in ' + STATES.get(state).name);
+    const street = body.slice(issues.includes('No name') ? 0 : 1, -1);
+    if (!street.length) issues.push('No street address');
+    else if (!street.some(l => /\d/.test(l))) issues.push('No house or box number');
+    return { issues, city, state, zip, street: street.join(' ') };
+  }
+  issues.push(...checkOther(body, last));
+  return { issues };
+}
+
+// The last line is not "City, ST ZIP": an address abroad, or an incomplete US one.
+function checkOther(body, last) {
+  if (stateOf(last)) return ['No ZIP code'];
+  const country = plain(last), rest = body.slice(2).map(plain);
+  const alone = COUNTRIES.has(country);
+  const inside = rest.map(l => l.match(COUNTRY_INSIDE)?.[1]).find(Boolean);
+  const out = [];
+  if (alone || inside) {
+    if (!alone) out.push('Put the country alone on the last line');
+    if (UK.includes(alone ? country : inside)) {
+      const code = body.map(l => l.match(UK_POSTCODE)).find(Boolean);
+      if (!code) out.push('No valid UK postcode');
+      else if (!code[2]) out.push('UK postcode needs a space: ' + (code[1] + ' ' + code[3]).toUpperCase() + '?');
+    }
+    return out;
+  }
+  if (CANADA_POSTCODE.test(last)) return ['Add CANADA as the last line'];
+  if (UK_POSTCODE.test(last)) return ['Add UNITED KINGDOM as the last line'];
+  const code = last.match(/(?:^|[\s,])([A-Z]{2})[\s,]+\d{5}(-\d{4})?$/);
+  if (code) return ['“' + code[1] + '” isn’t a US state'];
+  return [/\d{5}(-\d{4})?$/.test(last) ? 'No state' : 'Doesn’t end with City, ST ZIP or a country'];
+}
+
+const SHORT = { street: 'st', avenue: 'ave', av: 'ave', road: 'rd', drive: 'dr', lane: 'ln', court: 'ct', boulevard: 'blvd', place: 'pl', circle: 'cir',
+  terrace: 'ter', trail: 'trl', highway: 'hwy', parkway: 'pkwy', square: 'sq', north: 'n', south: 's', east: 'e', west: 'w', northeast: 'ne',
+  northwest: 'nw', southeast: 'se', southwest: 'sw', apartment: '#', apt: '#', unit: '#', suite: '#', ste: '#', saint: 'st' };
+const streetKey = s => s.toLowerCase().replace(/#/g, ' # ').replace(/[^\p{L}\p{N}#]+/gu, ' ').trim().split(' ')
+  .map(w => Object.hasOwn(SHORT, w) ? SHORT[w] : w).join(' ').replace(/(# )+/g, '# ');
+
+// Checks every label, then compares them with each other. Returns Map: label text -> { lines, count, issues }.
+function checkAll(labels) {
+  const out = new Map(), cities = new Map(), homes = new Map();
+  const group = (map, key, make) => map.get(key) ?? map.set(key, make()).get(key);
+  for (const lines of labels) group(out, lines.join('\n'), () => ({ lines, count: 0, ...checkAddress(lines) })).count++;
+  for (const a of out.values()) {
+    if (!a.city || !ZIP.test(a.zip)) continue;
+    a.prefixes = group(cities, plain(a.city) + '|' + a.state, () => new Map());
+    a.prefixes.set(a.zip.slice(0, 3), (a.prefixes.get(a.zip.slice(0, 3)) || 0) + 1);
+    if (a.street) (a.home = group(homes, streetKey(a.street) + '|' + a.zip.slice(0, 5), () => [])).push(a);
+  }
+  for (const a of out.values()) {
+    if (a.prefixes) {
+      const [common, n] = [...a.prefixes].reduce((x, y) => y[1] > x[1] ? y : x);
+      if (n > a.prefixes.get(a.zip.slice(0, 3))) a.issues.push('Check ZIP ' + a.zip + ': other ' + a.city + ' addresses here start with ' + common);
+    }
+    if (a.home?.length > 1) a.issues.push('Same address as ' + a.home.filter(b => b !== a).slice(0, 3).map(b => b.lines[0]).join(', '));
+  }
+  return out;
+}
+
+// ---- Text: drawn by the browser, so any installed font and any character works ----
+const FONTS = ['Helvetica', 'Arial', 'Avenir Next', 'Futura', 'Gill Sans', 'Optima', 'Verdana', 'Georgia', 'Times New Roman',
+  'Baskerville', 'Didot', 'Garamond', 'Hoefler Text', 'Palatino', 'Copperplate', 'American Typewriter', 'Courier New',
+  'Apple Chancery', 'Bradley Hand', 'Brush Script MT', 'Chalkboard', 'Marker Felt', 'Noteworthy', 'Papyrus', 'SignPainter', 'Snell Roundhand'];
+// Every PDF reader supplies these, so text mode needs no font file. Values are their PDF names.
+const TEXT_FONTS = { Helvetica: 'Helvetica', Times: 'Times-Roman', Courier: 'Courier' };
+const WIN_ANSI = '€\0‚ƒ„…†‡ˆ‰Š‹Œ\0Ž\0\0‘’“”•–—˜™š›œ\0žŸ';  // character codes 128-159
+
+// A PDF string in WinAnsi encoding, or null if a character isn't in it.
+function pdfString(s) {
+  let out = '';
+  for (const c of s) {
+    const n = c.codePointAt(0), i = WIN_ANSI.indexOf(c);
+    const code = (n >= 32 && n < 127) || (n >= 160 && n < 256) ? n : i >= 0 ? 128 + i : 0;
+    if (!code) return null;
+    out += code > 126 || '()\\'.includes(c) ? '\\' + code.toString(8).padStart(3, '0') : c;
+  }
+  return '(' + out + ')';
+}
+
+const measurer = document.createElement('canvas').getContext('2d');
+const family = name => '"' + name.replace(/["\\]/g, '') + '", Helvetica, Arial, sans-serif';
+
+function textWidth(s, font, asText) {  // width at 1pt
+  measurer.font = '100px ' + family(font);
+  // PDF text has no kerning or ligatures, so its width is the sum of its characters.
+  if (asText) return [...s].reduce((w, c) => w + measurer.measureText(c).width, 0) / 100;
+  return measurer.measureText(s).width / 100;
+}
+
+// An installed font overrides the fallback, so the width is the same whichever fallback is named.
+function installed(name) {
+  const width = fallback => {
+    measurer.font = '100px "' + name.replace(/["\\]/g, '') + '", ' + fallback;
+    return measurer.measureText('mmmwwwiiill10').width;
+  };
+  return width('monospace') === width('serif');
+}
+
+// ---- Layout, shared by the preview and the PDF. y is down from the top of the page. ----
+function layout(labels, o) {
+  const T = o.template, pages = [];
+  labels.forEach((lines, i) => {
+    const slot = i + o.start - 1, p = Math.floor(slot / (T.cols * T.rows)), pos = slot % (T.cols * T.rows);
+    const x = T.left + (pos % T.cols) * T.pitchX + o.dx * IN;
+    const y = T.top + Math.floor(pos / T.cols) * T.pitchY + o.dy * IN;
+    const asText = o.asText && lines.every(l => pdfString(l) !== null);
+    const widths = lines.map(l => textWidth(l, o.font, asText));
+    const size = Math.min(o.size, (T.w - 2 * T.padX) / max(widths), (T.h - 2 * T.padY) / (lines.length * LEADING));
+    const lead = size * LEADING;
+    const first = y + (T.h - lines.length * lead) / 2 + lead / 2 + size * 0.35;
+    (pages[p] ??= []).push({ x, y, w: T.w, h: T.h, size, font: o.font, asText, lines: lines.map((s, k) => ({
+      s, y: first + k * lead,
+      x: o.align === 'center' ? x + (T.w - widths[k] * size) / 2 : x + T.padX,
+    })) });
+  });
+  return pages;
+}
+
+// One label's text as a compressed 600 dpi grayscale image, cropped to the ink. The canvas is reused
+// because browsers limit total canvas memory. The result's x, y, w, h are in points on the page.
+async function drawLabel(l, canvas) {
+  const k = 600 / 72, ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const font = l.size + 'px ' + family(l.font);
+  ctx.font = font;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const t of l.lines) {
+    const m = ctx.measureText(t.s);
+    x0 = Math.min(x0, t.x - m.actualBoundingBoxLeft); x1 = Math.max(x1, t.x + m.actualBoundingBoxRight);
+    y0 = Math.min(y0, t.y - m.actualBoundingBoxAscent); y1 = Math.max(y1, t.y + m.actualBoundingBoxDescent);
+  }
+  x0 = Math.floor((Math.max(x0 - 1, l.x)) * k) / k; y0 = Math.floor((Math.max(y0 - 1, l.y)) * k) / k;
+  const w = Math.max(1, Math.ceil((Math.min(x1 + 1, l.x + l.w) - x0) * k)), h = Math.max(1, Math.ceil((Math.min(y1 + 1, l.y + l.h) - y0) * k));
+  canvas.width = w; canvas.height = h;  // also resets the drawing state
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+  ctx.scale(k, k);
+  ctx.fillStyle = '#000';
+  ctx.font = font;
+  for (const t of l.lines) ctx.fillText(t.s, t.x - x0, t.y - y0);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Uint8Array(w * h);
+  for (let i = 0; i < gray.length; i++) gray[i] = rgba[i * 4];
+  const zipped = new Blob([gray]).stream().pipeThrough(new CompressionStream('deflate'));
+  return { x: x0, y: y0, w: w / k, h: h / k, pxW: w, pxH: h, data: new Uint8Array(await new Response(zipped).arrayBuffer()) };
+}
+
+async function makePdf(pages, outline, onProgress = () => {}) {
+  const n = v => v.toFixed(3);
+  const parts = [], offsets = [];
+  let at = 0;
+  const put = p => { parts.push(p); at += p.length; };  // strings here are all ASCII
+  const obj = (id, dict, stream) => {
+    offsets[id] = at;
+    put(id + ' 0 obj\n' + dict + '\n');
+    if (stream) { put('stream\n'); put(stream); put('\nendstream\n'); }
+    put('endobj\n');
+  };
+  put('%PDF-1.4\n%');
+  put(Uint8Array.of(0xE2, 0xE3, 0xCF, 0xD3, 10));  // marks the file as binary
+  const canvas = document.createElement('canvas');
+  let next = 3;
+  const kids = [], textLabel = pages.flat().find(l => l.asText), fontId = textLabel && next++;
+  if (textLabel) obj(fontId, '<< /Type /Font /Subtype /Type1 /BaseFont /' + TEXT_FONTS[textLabel.font] + ' /Encoding /WinAnsiEncoding >>');
+  for (const [i, page] of pages.entries()) {
+    onProgress(i / pages.length);
+    await new Promise(r => setTimeout(r));  // lets the browser repaint and free memory
+    const pageId = next++, contentId = next++;
+    let content = '', images = '';
+    for (const l of page) {
+      if (l.asText) {
+        for (const t of l.lines) content += 'BT /F1 ' + n(l.size) + ' Tf ' + n(t.x) + ' ' + n(PAGE_H - t.y) + ' Td ' + pdfString(t.s) + ' Tj ET\n';
+      } else {
+        const id = next++, img = await drawLabel(l, canvas);
+        obj(id, '<< /Type /XObject /Subtype /Image /Width ' + img.pxW + ' /Height ' + img.pxH +
+          ' /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ' + img.data.length + ' >>', img.data);
+        images += '/I' + id + ' ' + id + ' 0 R ';
+        content += 'q ' + [img.w, 0, 0, img.h, img.x, PAGE_H - img.y - img.h].map(n).join(' ') + ' cm /I' + id + ' Do Q\n';
+      }
+      if (outline) content += '0.5 w 0.6 G ' + [l.x, PAGE_H - l.y - l.h, l.w, l.h].map(n).join(' ') + ' re S\n';
+    }
+    kids.push(pageId + ' 0 R');
+    obj(contentId, '<< /Length ' + content.length + ' >>', content);
+    obj(pageId, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << ' + images + '>>' +
+      (fontId ? ' /Font << /F1 ' + fontId + ' 0 R >>' : '') + ' >> /Contents ' + contentId + ' 0 R >>');
+  }
+  obj(1, '<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>');
+  obj(2, '<< /Type /Pages /Count ' + pages.length + ' /Kids [' + kids.join(' ') + '] >>');
+  const xref = at;
+  put('xref\n0 ' + next + '\n0000000000 65535 f \n' + offsets.slice(1).map(a => String(a).padStart(10, '0') + ' 00000 n \n').join(''));
+  put('trailer\n<< /Size ' + next + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n');
+  return new Blob(parts, { type: 'application/pdf' });
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const choices = new Map();  // label text -> print it? (only for flagged labels)
+let pages = [], busy = false;
+
+const saved = { template: '18663', mode: 'graphics', font: 'Helvetica', textFont: 'Helvetica', align: 'left', byTemplate: {} };
+
+function options() {
+  const num = (id, lo, hi, dflt) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt; };
+  const T = TEMPLATES[$('template').value];
+  return { template: T, start: Math.round(num('start', 1, T.cols * T.rows, 1)), size: num('size', 6, 30, T.size), align: $('align').value,
+           asText: $('mode').value === 'text', font: $('font').value || $('other').value.trim() || 'Helvetica', dx: num('dx', -1, 1, 0), dy: num('dy', -1, 1, 0) };
+}
+
+// Each mode has its own font menu and remembers its own choice.
+function showFonts() {
+  const asText = $('mode').value === 'text', font = asText ? saved.textFont : saved.font;
+  const names = asText ? Object.keys(TEXT_FONTS) : FONTS.filter(f => f === 'Helvetica' || installed(f));
+  $('font').replaceChildren(...names.map(f => { const opt = new Option(f, f); opt.style.fontFamily = family(f); return opt; }));
+  if (!asText) $('font').add(new Option('Other installed font…', ''));
+  $('font').value = font;
+  if ($('font').selectedIndex < 0) { $('font').value = ''; $('other').value = font; }
+}
+
+// Font size and nudges are remembered separately for each template.
+function showTemplate() {
+  const id = $('template').value, T = TEMPLATES[id], s = { size: T.size, dx: 0, dy: 0, ...saved.byTemplate[id] };
+  for (const k of ['size', 'dx', 'dy']) $(k).value = s[k];
+  $('start').value = 1;
+  $('start').max = $('per').textContent = T.cols * T.rows;
+}
+
+function render() {
+  const text = $('text').value, o = options();
+  let all = text.length > MAX_TEXT ? [] : parseBlocks(text);
+  const limit = text.length > MAX_TEXT ? TOO_BIG : all.length > MAX_LABELS ? tooMany(all.length) : '';
+  if (limit) all = [];  // print nothing rather than quietly leave people out
+  const checked = checkAll(all);
+  const wanted = key => !checked.get(key).tooLong && (choices.get(key) ?? !checked.get(key).issues.includes('No address'));
+  // Unticking a label skips it; if its only fault is being repeated, the first copy still prints.
+  const copies = key => { const a = checked.get(key); return wanted(key) ? a.count : a.issues.length ? 0 : 1; };
+  const printed = new Map(), labels = [];
+  for (const lines of all) {
+    const key = lines.join('\n'), n = printed.get(key) || 0;
+    if (n < copies(key)) { labels.push(lines); printed.set(key, n + 1); }
+  }
+  pages = layout(labels, o);
+  $('otherRow').hidden = $('font').value !== '';
+  $('fontNote').hidden = installed(o.font);
+  const drawn = o.asText ? pages.flat().filter(l => !l.asText) : [];
+  $('modeNote').hidden = !drawn.length;
+  $('modeNote').textContent = 'Stored as graphics because of characters text mode lacks: ' + drawn.map(l => l.lines[0].s).join(', ');
+  $('save').disabled = busy || !labels.length;
+  $('count').textContent = limit || labels.length + (labels.length === 1 ? ' label on ' : ' labels on ') + pages.length + ' sheet' + (pages.length === 1 ? '' : 's') +
+    (all.length > labels.length ? ', ' + (all.length - labels.length) + ' skipped' : '');
+
+  const flagged = [...checked].filter(([, a]) => a.issues.length || a.count > 1);
+  $('warn').replaceChildren(...flagged.map(([key, a]) => {
+    const label = document.createElement('label'), box = document.createElement('input'), small = document.createElement('small');
+    box.type = 'checkbox';
+    box.checked = wanted(key);
+    box.disabled = !!a.tooLong;
+    box.onchange = () => { choices.set(key, box.checked); render(); };
+    const n = copies(key), why = a.count > 1 ? [...a.issues, 'Listed ' + a.count + ' times'] : a.issues;
+    small.textContent = why.join('. ') + (n ? ' (will print' + (a.count > 1 ? ' ' + n + '×' : '') + ')' : ' (skipped)');
+    label.append(box, ' ' + a.lines[0].slice(0, 80), small);
+    return label;
+  }));
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (name, attrs, text) => { const e = document.createElementNS(NS, name); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text) e.textContent = text; return e; };
+  $('pages').replaceChildren(...pages.map(page => {
+    const svg = el('svg', { viewBox: '0 0 ' + PAGE_W + ' ' + PAGE_H });
+    const T = o.template;
+    for (let i = 0; i < T.cols * T.rows; i++)
+      svg.append(el('rect', { x: T.left + (i % T.cols) * T.pitchX, y: T.top + Math.floor(i / T.cols) * T.pitchY, width: T.w, height: T.h, rx: 6, fill: 'none', stroke: '#bbb' }));
+    for (const l of page) for (const t of l.lines)
+      svg.append(el('text', { x: t.x, y: t.y, 'font-size': l.size, 'font-family': family(l.font), fill: '#000',
+        ...(l.asText && { style: 'font-kerning: none; font-variant-ligatures: none' }) }, t.s));
+    return svg;
+  }));
+  Object.assign(saved, { template: $('template').value, mode: $('mode').value, [o.asText ? 'textFont' : 'font']: o.font, align: o.align });
+  saved.byTemplate[saved.template] = { size: o.size, dx: o.dx, dy: o.dy };
+  try { localStorage.labelSettings = JSON.stringify(saved); } catch {}
+}
+
+function note(message) { $('fileNote').textContent = message; $('fileNote').hidden = !message; }
+function load(labels) {
+  if (labels.length > MAX_LABELS) throw new Error(tooMany(labels.length));
+  const text = toText(labels);
+  if (text.length > MAX_TEXT) throw new Error(TOO_BIG);
+  $('text').value = text; choices.clear(); render();
+}
+async function loadFile(f) {
+  if (!f) return;
+  let error = '';
+  try {
+    if (f.size > MAX_INPUT) throw new Error(TOO_BIG);
+    const labels = parseInput(decodeFile(await f.arrayBuffer()), /\.csv$/i.test(f.name) ? ',' : /\.tsv$/i.test(f.name) ? '\t' : undefined);
+    if (!labels.length) throw new Error('No addresses found in that file.');
+    load(labels);
+  } catch (e) { error = e.message; }
+  note(error);
+}
+
+// Sheets and Excel put an HTML table on the clipboard, which keeps cell boundaries exactly.
+function tableRows(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('script, style').forEach(e => e.remove());
+  // When line breaks are <br>, other newlines are only source wrapping (Excel does this).
+  if (doc.querySelector('td br')) {
+    const walk = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) walk.currentNode.data = walk.currentNode.data.replace(/\s+/g, ' ');
+  }
+  doc.querySelectorAll('br').forEach(b => b.replaceWith('\n'));
+  return [...doc.querySelectorAll('tr')].map(tr => [...tr.cells].map(td => td.textContent));
+}
+
+function paste(e) {
+  const html = e.clipboardData.getData('text/html'), plainText = e.clipboardData.getData('text/plain');
+  if (plainText.length > MAX_INPUT) throw new Error(TOO_BIG);
+  const rows = html.length > 4 * MAX_INPUT ? [] : tableRows(html);
+  const labels = rows.length ? rowsToLabels(rows) : parseInput(plainText);
+  if (labels.length > MAX_LABELS) throw new Error(tooMany(labels.length));
+  const t = $('text');
+  // Into an empty box (or over everything): load as addresses. Otherwise it is an ordinary edit.
+  const replacing = !t.value.trim() || (t.selectionStart === 0 && t.selectionEnd === t.value.length);
+  if (replacing) { e.preventDefault(); load(labels); }
+  else if (t.value.length + (rows.length ? toText(labels) : plainText).length > MAX_TEXT) throw new Error(TOO_BIG);
+  else if (rows.length) {
+    e.preventDefault();
+    const before = t.value.slice(0, t.selectionStart).trim(), after = t.value.slice(t.selectionEnd).trim();
+    t.setRangeText((before && '\n\n') + toText(labels) + (after && '\n\n'), t.selectionStart, t.selectionEnd, 'end');
+    render();
+  }
+}
+$('text').addEventListener('paste', e => {
+  try { paste(e); note(''); } catch (err) { e.preventDefault(); note(err.message); }
+});
+$('file').onchange = async e => { await loadFile(e.target.files[0]); e.target.value = ''; };
+const hasFile = e => e.dataTransfer.types.includes('Files');
+document.addEventListener('dragover', e => { if (hasFile(e)) e.preventDefault(); });
+document.addEventListener('drop', e => { if (hasFile(e)) { e.preventDefault(); loadFile(e.dataTransfer.files[0]); } });
+$('template').addEventListener('input', () => { showTemplate(); render(); });
+$('mode').addEventListener('input', () => { showFonts(); render(); });
+for (const id of ['text', 'start', 'font', 'other', 'size', 'align', 'dx', 'dy']) $(id).addEventListener('input', render);
+
+$('save').onclick = async () => {
+  const button = $('save'), name = 'address-labels-' + $('template').value + '.pdf';
+  busy = button.disabled = true; button.textContent = 'Making PDF…';
+  try {
+    const url = URL.createObjectURL(await makePdf(pages, $('outline').checked,
+      p => { button.textContent = 'Making PDF… ' + Math.round(p * 100) + '%'; }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) { alert('Could not make the PDF: ' + e.message); }
+  busy = false; button.textContent = 'Download PDF'; button.disabled = !pages.length;
+};
+
+try {
+  const old = localStorage.labelOptions;  // settings from before templates existed
+  if (localStorage.labelSettings) Object.assign(saved, JSON.parse(localStorage.labelSettings));  // checked below
+  else if (old) { const { align, ...rest } = JSON.parse(old); saved.align = align; saved.byTemplate[18663] = rest; }
+} catch {}
+if (!Object.hasOwn(TEMPLATES, saved.template)) saved.template = '18663';
+if (saved.mode !== 'text') saved.mode = 'graphics';
+if (!Object.hasOwn(TEXT_FONTS, saved.textFont)) saved.textFont = 'Helvetica';
+if (typeof saved.font !== 'string') saved.font = 'Helvetica';
+if (saved.align !== 'center') saved.align = 'left';
+if (!saved.byTemplate || typeof saved.byTemplate !== 'object') saved.byTemplate = {};
+for (const id of Object.keys(TEMPLATES).reverse()) $('template').add(new Option(TEMPLATES[id].name, id));
+$('template').value = saved.template;
+$('align').value = saved.align;
+$('mode').value = saved.mode;
+showFonts();
+showTemplate();
+render();
+</script>
+</html>
