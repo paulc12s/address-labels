@@ -21,8 +21,16 @@ Before using label sheets, print one page on plain paper with **Print label outl
 - **Graphics**: any installed font, stored as 600 dpi images.
 - **Text**: small, selectable PDFs in Helvetica, Times or Courier. A label with characters those fonts lack is stored as graphics.
 
+## Address checks
+
+- **US**: ZIP format and state, missing parts, ZIPs that don't fit other addresses in the same city, and different names at one address.
+- **UK**: the postcode district must belong to the post town. A **Fix** button rewrites the label in Royal Mail layout (street, TOWN, POSTCODE, UNITED KINGDOM).
+- **Other countries**: the country must be alone on the last line. A **Fix** button moves it there in capitals.
+
+UK postcode districts and post towns come from Wikipedia's [List of postcode districts in the United Kingdom](https://en.wikipedia.org/wiki/List_of_postcode_districts_in_the_United_Kingdom) (CC BY-SA 4.0).
+
 ## Limits
 
 - 2,000 addresses per PDF.
-- Address checks are offline. They catch missing or inconsistent parts, such as a ZIP code in the wrong state, but cannot tell whether an address exists.
+- Address checks are offline. They catch missing or inconsistent parts, such as a ZIP code in the wrong state or a UK postcode that doesn't belong to the town, but cannot tell whether an address exists.
 - Tested in Chrome on macOS.
